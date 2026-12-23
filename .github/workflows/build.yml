@@ -1,0 +1,302 @@
+# Builds QuillSay for Windows and macOS from the PRIVATE repo saifullahomer/quillsay and publishes
+# the installers here as a GitHub Release. Installed apps update from
+# https://github.com/saifullahomer/quillsay-releases/releases/latest/download/latest.json
+#
+# Why it runs here: Actions on public repos are free, so the builds don't need a paid plan.
+# The source code stays private:
+#   - It is read with SOURCE_DEPLOY_KEY, a read-only deploy key on saifullahomer/quillsay only.
+#   - Build output (PyInstaller, Inno Setup, the Mac smoke test) goes to a log file on the runner,
+#     never to the public log. On failure only error/exception lines are shown, no source lines.
+#   - Nothing but the finished installers is saved (run artifacts for 1 day, then the Release).
+#   - No pip cache, no other caches.
+#   - Only schedule and workflow_dispatch trigger it: no pull_request, so nobody outside can run it,
+#     and workflow_dispatch needs write access to this repo.
+#
+# Every 15 minutes it checks the private repo's main branch. If app code changed since the commit
+# the latest release was built from, it builds and publishes the next version <major>.<minor>.<n>.
+# Changes only under web/, mobile/, .github/ or *.md don't release (same rule as before).
+#
+# Optional secrets for a signed Mac build: MAC_CERT_P12_BASE64, MAC_CERT_PASSWORD, MAC_SIGN_IDENTITY,
+# and to notarize APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD. Without them the Mac app is ad-hoc signed.
+name: Build and publish
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of saifullahomer/quillsay to build"
+        default: main
+      force:
+        description: "Build even if no app code changed"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: saifullahomer/quillsay
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      version: ${{ steps.decide.outputs.version }}
+      notes: ${{ steps.decide.outputs.notes }}
+    steps:
+      - name: Decide whether to build
+        id: decide
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'main' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::warning::Secret SOURCE_DEPLOY_KEY is missing (read-only deploy key for $SOURCE_REPO). Nothing built."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "::error::bad ref"; exit 1; fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source_key
+          chmod 600 ~/.ssh/source_key
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
+          git clone -q --filter=blob:none --no-checkout "git@github.com:${SOURCE_REPO}.git" src
+          sha=$(git -C src rev-parse --verify "origin/$REF^{commit}" 2>/dev/null || git -C src rev-parse --verify "$REF^{commit}")
+          rm -f ~/.ssh/source_key
+
+          # The commit the latest release was built from: a marker in its notes, or for releases made
+          # before this workflow, the commit whose subject is the first line of the notes.
+          body=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
+          last=$(grep -oP '<!-- source: \K[0-9a-f]{40}' <<<"$body" | head -1 || true)
+          if [ -z "$last" ] && [ -n "$body" ]; then
+            first=$(head -1 <<<"$body" | tr -d '\r')
+            last=$(git -C src log --format='%H%x09%s' "$sha" | awk -F'\t' -v s="$first" '$2==s {print $1; exit}')
+          fi
+
+          app_paths=(. ':(exclude)web' ':(exclude)mobile' ':(exclude).github' ':(exclude,glob)**/*.md')
+          if [ -n "$last" ]; then
+            notes=$(git -C src log --no-merges --format='%s' "$last..$sha" -- "${app_paths[@]}")
+          else
+            notes=$(git -C src log -1 --format='%s' "$sha")
+          fi
+          if [ -z "$notes" ] && [ "$FORCE" != "true" ]; then
+            echo "No app changes since ${last:0:7}; nothing to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -n "$notes" ] || notes=$(git -C src log -1 --format='%s' "$sha")
+
+          base=$(git -C src show "$sha:quillsay/__init__.py" | grep -oP '__version__\s*=\s*"\K[0-9]+\.[0-9]+')
+          n=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' \
+                | grep -oP "^v${base//./\\.}\.\K[0-9]+$" | sort -n | tail -1 || true)
+          version="${base}.$(( ${n:-0} + 1 ))"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || { echo "::error::bad version $version"; exit 1; }
+
+          echo "Building QuillSay $version from ${sha:0:7} (last release from ${last:0:7})"
+          {
+            echo "build=true"
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "notes<<NOTES_EOF"
+            echo "$notes"
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: src
+        shell: bash
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q -r requirements.txt -r requirements-dev.txt
+          choco install innosetup --no-progress -y > "$RUNNER_TEMP/choco.log" 2>&1 || { tail -5 "$RUNNER_TEMP/choco.log"; exit 1; }
+
+      - name: Build installer (output kept off the public log)
+        working-directory: src
+        shell: bash
+        env:
+          NOTES: ${{ needs.check.outputs.notes }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if python packaging/build.py --version "$VERSION" \
+               --url-base "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/" \
+               --notes "$NOTES" > "$log" 2>&1; then
+            ls -l dist/QuillSay-Setup-*.exe dist/latest.json
+          else
+            echo "::error::Windows build failed. Error lines (no source code):"
+            grep -E '^([A-Za-z_.]*(Error|Exception)\b|ERROR|error:|build failed|installer missing|Inno Setup)' "$log" | cut -c1-300 | tail -20 || true
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuillSay-windows
+          path: |
+            src/dist/QuillSay-Setup-*.exe
+            src/dist/QuillSay-Setup.exe
+            src/dist/QuillSay-Setup-*.exe.sha256
+            src/dist/latest.json
+          retention-days: 1
+          if-no-files-found: error
+
+  build-mac:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15         # Apple silicon
+            arch: arm64
+          - runner: macos-15-intel   # Intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: src
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q -r requirements.txt -r requirements-dev.txt
+
+      - name: Import the Developer ID certificate (if configured)
+        id: cert
+        env:
+          CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+        run: |
+          if [ -z "$CERT_P12_BASE64" ] || [ -z "$SIGN_IDENTITY" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Mac build will be ad-hoc signed (no Developer ID secrets)."
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/quillsay.keychain-db"
+          kcpw="$(uuidgen)"
+          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc" > /dev/null
+          security set-key-partition-list -S apple-tool:,apple: -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" login.keychain
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build QuillSay.app (output kept off the public log)
+        working-directory: src
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          SIGNED: ${{ steps.cert.outputs.signed }}
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          [ "$SIGNED" = "true" ] || unset MAC_SIGN_IDENTITY
+          log="$RUNNER_TEMP/build.log"
+          if python packaging/build_mac.py --version "$VERSION" --smoke-test \
+               --url-base "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/" > "$log" 2>&1; then
+            ls -l dist/QuillSay-mac-*.zip dist/QuillSay-*.dmg
+          else
+            echo "::error::Mac build failed. Error lines (no source code):"
+            grep -E '^([A-Za-z_.]*(Error|Exception)\b|ERROR|error:|build failed|smoke test failed)' "$log" | cut -c1-300 | tail -20 || true
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuillSay-mac-${{ matrix.arch }}
+          path: |
+            src/dist/QuillSay-mac-*.zip
+            src/dist/QuillSay-*.dmg
+            src/dist/*.sha256
+            src/dist/latest-mac-*.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Remove the temporary keychain
+        if: always() && steps.cert.outputs.signed == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/quillsay.keychain-db" || true
+
+  publish:
+    needs: [check, build-windows, build-mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: QuillSay-*
+          path: parts
+          merge-multiple: true
+
+      - name: Merge latest.json (Windows fields + "mac" per architecture)
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          feed = json.load(open("parts/latest.json"))
+          mac = {}
+          for f in sorted(glob.glob("parts/latest-mac-*.json")):
+              mac.update(json.load(open(f)))
+          feed["mac"] = mac
+          with open("parts/latest.json", "w") as fh:
+              json.dump(feed, fh, indent=2)
+              fh.write("\n")
+          PY
+          rm -f parts/latest-mac-*.json
+          ls -l parts
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          NOTES: ${{ needs.check.outputs.notes }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          printf '%s\n\n<!-- source: %s -->\n' "$NOTES" "$SHA" > notes.md
+          gh release create "v$VERSION" parts/* --repo "$GITHUB_REPOSITORY" \
+            --title "QuillSay $VERSION" --notes-file notes.md --target main --latest
