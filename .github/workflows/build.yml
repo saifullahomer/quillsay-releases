@@ -77,10 +77,11 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source_key
           chmod 600 ~/.ssh/source_key
+          # Removed when this step ends; later git commands (blob:none clone) still fetch with it.
+          trap 'rm -f ~/.ssh/source_key' EXIT
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
           git clone -q --filter=blob:none --no-checkout "git@github.com:${SOURCE_REPO}.git" src
           sha=$(git -C src rev-parse --verify "origin/$REF^{commit}" 2>/dev/null || git -C src rev-parse --verify "$REF^{commit}")
-          rm -f ~/.ssh/source_key
 
           # The commit the latest release was built from: a marker in its notes, or for releases made
           # before this workflow, the commit whose subject is the first line of the notes.
