@@ -99,6 +99,17 @@ jobs:
           else
             notes=$(git -C src log -1 --format='%s' "$sha")
           fi
+          # A release published without the Apple-silicon Mac build (GitHub sometimes has no arm64 Mac
+          # runner free) is rebuilt as the next version, so those Macs get an update too.
+          partial=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" \
+                      | python3 -c 'import json,sys; print("" if "arm64" in (json.load(sys.stdin).get("mac") or {}) else "yes")' || true)
+          # At most every 3 hours, so a long arm64 outage doesn't push a new version every 15 minutes.
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .published_at 2>/dev/null || echo "")
+          age=$(( $(date +%s) - $(date -d "${published:-now}" +%s) ))
+          if [ -z "$notes" ] && [ "$partial" = "yes" ] && [ "$age" -gt 10800 ]; then
+            echo "Latest release has no Apple-silicon build; building again."
+            FORCE=true
+          fi
           if [ -z "$notes" ] && [ "$FORCE" != "true" ]; then
             echo "No app changes since ${last:0:7}; nothing to build."
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -271,7 +282,11 @@ jobs:
 
   publish:
     needs: [check, build-windows, build-mac]
-    if: github.event_name == 'schedule' || inputs.publish
+    # Publishes even if one Mac job failed (e.g. no Apple-silicon runner was free); the merge step
+    # below still requires the Windows and Intel Mac builds.
+    if: >-
+      always() && needs.check.outputs.build == 'true' && needs.build-windows.result == 'success'
+      && (github.event_name == 'schedule' || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -290,6 +305,10 @@ jobs:
           mac = {}
           for f in sorted(glob.glob("parts/latest-mac-*.json")):
               mac.update(json.load(open(f)))
+          if "x86_64" not in mac:
+              raise SystemExit("Intel Mac build missing; not publishing")
+          if "arm64" not in mac:
+              print("::warning::No Apple-silicon Mac build this time; publishing without it. The next check rebuilds it.")
           feed["mac"] = mac
           with open("parts/latest.json", "w") as fh:
               json.dump(feed, fh, indent=2)
