@@ -1,0 +1,42 @@
+# Keeps "Build and publish" checking for new app code every ~15 minutes.
+#
+# Why this exists: GitHub's own `schedule` trigger in build.yml never fired on this repo
+# (checked 2026-12-23: no scheduled run in 2 hours, even after re-registering the cron line).
+# So this workflow starts build.yml, waits 15 minutes, then starts itself again. Workflow_dispatch
+# is the one event the built-in GITHUB_TOKEN may trigger, so no personal token is needed, and
+# runner time on a public repo is free. The schedule below restarts the chain if it ever breaks
+# (and if GitHub's timer starts working). Concurrency keeps a single chain alive: a newer tick
+# cancels an older one.
+#
+# To start the chain by hand: Actions -> Tick -> Run workflow.
+name: Tick
+
+on:
+  schedule:
+    - cron: "11 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: tick
+  cancel-in-progress: true
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Start a build check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Wait 15 minutes
+        run: sleep 900
+
+      - name: Start the next tick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run tick.yml --repo "$GITHUB_REPOSITORY" --ref main
