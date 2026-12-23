@@ -21,9 +21,8 @@
 name: Build and publish
 
 on:
-  # schedule is off until the first run's logs and files have been checked; it comes back in a follow-up.
-  # schedule:
-  #   - cron: "*/15 * * * *"
+  schedule:
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       ref:
