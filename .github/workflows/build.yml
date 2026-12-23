@@ -22,7 +22,7 @@ name: Build and publish
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"   # every 15 min, off the busy :00 mark
   workflow_dispatch:
     inputs:
       ref:
