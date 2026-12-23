@@ -21,8 +21,9 @@
 name: Build and publish
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
+  # schedule is off until the first run's logs and files have been checked; it comes back in a follow-up.
+  # schedule:
+  #   - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -32,6 +33,10 @@ on:
         description: "Build even if no app code changed"
         type: boolean
         default: false
+      publish:
+        description: "Publish the release (off = build only, for checking)"
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -80,10 +85,12 @@ jobs:
           # The commit the latest release was built from: a marker in its notes, or for releases made
           # before this workflow, the commit whose subject is the first line of the notes.
           body=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
-          last=$(grep -oP '<!-- source: \K[0-9a-f]{40}' <<<"$body" | head -1 || true)
+          last=$(grep -m1 -oP '<!-- source: \K[0-9a-f]{40}' <<<"$body" || true)
           if [ -z "$last" ] && [ -n "$body" ]; then
             first=$(head -1 <<<"$body" | tr -d '\r')
-            last=$(git -C src log --format='%H%x09%s' "$sha" | awk -F'\t' -v s="$first" '$2==s {print $1; exit}')
+            # No pipe into an early-exiting awk: with pipefail, git's SIGPIPE would fail the step (exit 141).
+            git -C src log --format='%H%x09%s' "$sha" > "$RUNNER_TEMP/subjects.txt"
+            last=$(awk -F'\t' -v s="$first" '$2==s {print $1; exit}' "$RUNNER_TEMP/subjects.txt")
           fi
 
           app_paths=(. ':(exclude)web' ':(exclude)mobile' ':(exclude).github' ':(exclude,glob)**/*.md')
@@ -264,6 +271,7 @@ jobs:
 
   publish:
     needs: [check, build-windows, build-mac]
+    if: github.event_name == 'schedule' || inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
